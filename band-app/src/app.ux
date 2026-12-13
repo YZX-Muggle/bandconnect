@@ -1,0 +1,14 @@
+<script>
+/**
+ * 全局入口。
+ */
+export default {}
+</script>
+
+<style>
+/* 全局样式 */
+.page-root {
+  flex-direction: column;
+  background-color: #000000;
+}
+</style>

@@ -1,0 +1,16 @@
+[source.crates-io]
+replace-with = 'rsproxy-sparse'
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[registries.rsproxy]
+index = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true
+
+[target.x86_64-pc-windows-gnu]
+linker = "C:\\mingw\\bin\\gcc.exe"
+# GNU ld 无法处理含中文的依赖路径，预编译导入库已复制到纯英文路径
+rustflags = ["-Lnative=C:/Users/user/AppData/Local/Temp/gnu-libs/lib"]

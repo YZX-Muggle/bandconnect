@@ -1,0 +1,22 @@
+node_modules/
+target/
+build/
+.temp_band-app/
+__pycache__/
+.env
+dist/
+*.log
+.DS_Store
+
+# 凭据与密钥（切勿提交）
+credentials/pc-direct-config.json
+band-app/sign/*.pem
+band-app/sign/*.key
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+
+# 手环构建产物
+*.rpk

@@ -1,0 +1,27 @@
+bandconnect
+Copyright (C) 2026 bandconnect contributors
+
+This project is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0). See the LICENSE file for the full license text.
+
+Third-party components included in this repository are also distributed
+under AGPL-3.0:
+
+1. AstroBox-NG-Module-Core (Rust crate: corelib)
+   Copyright (C) AstralSight Studios
+   https://github.com/AstralSightStudios/AstroBox-NG
+
+2. pb
+   Part of AstroBox-NG
+   Copyright (C) AstralSight Studios
+   https://github.com/AstralSightStudios/AstroBox-NG
+
+3. vivo_msgpack
+   Part of AstroBox-NG ab-modules
+   Copyright (C) AstralSight Studios
+   https://github.com/AstralSightStudios/AstroBox-NG
+   Note: the upstream vivo_msgpack directory does not ship a separate
+   LICENSE file; it is distributed as part of AstroBox-NG under AGPL-3.0.
+
+The full AGPL-3.0 text is provided in the root LICENSE file and, where
+present, in each component's own directory.

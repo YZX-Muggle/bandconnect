@@ -1,0 +1,31 @@
+{
+  "package": "com.band.pccontrol",
+  "name": "PC遥控器",
+  "versionName": "2.6.4",
+  "versionCode": 20,
+  "minPlatformVersion": 1100,
+  "icon": "/assets/icon.png",
+  "simulationVersion": "default",
+  "deviceTypeList": ["watch"],
+  "features": [
+    { "name": "system.interconnect" },
+    { "name": "system.prompt" }
+  ],
+  "permissions": [],
+  "config": {
+    "logLevel": "error",
+    "designWidth": 192
+  },
+  "display": {
+    "backgroundColor": "#000000"
+  },
+  "router": {
+    "entry": "pages/index",
+    "pages": {
+      "pages/index": {
+        "component": "index"
+      }
+    }
+  },
+  "minAPILevel": 1
+}

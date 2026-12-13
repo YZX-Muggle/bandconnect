@@ -1,0 +1,808 @@
+<template>
+  <div class="page" onswipe="onSwipe">
+    <!-- 顶部状态：两行，避免被胶囊屏弧形边裁切 -->
+    <div class="head">
+      <div class="head-row">
+        <div class="dot {{linked ? 'dot-ok' : 'dot-off'}}"></div>
+        <text class="status">{{status}}</text>
+        <input class="mini" type="button" value="重连" onclick="onReconnect" />
+      </div>
+      <div class="head-row">
+        <text class="sub">{{sub}}</text>
+        <input class="mini" type="button" value="{{diagOpen || view !== 'main' ? '返回' : '诊断'}}" onclick="onNav" />
+      </div>
+    </div>
+
+    <!-- 主界面：五个入口 -->
+    <div class="pad {{busy ? 'dim' : ''}}" if="{{!diagOpen && view === 'main'}}">
+      <div class="row row-top">
+        <input class="btn btn-left" type="button" value="音量" onclick="onOpenVol" />
+        <input class="btn" type="button" value="运行" onclick="onOpenRun" />
+      </div>
+      <div class="row">
+        <input class="btn btn-left alt" type="button" value="Alt+Tab" onclick="onAltTab" />
+        <input class="btn alt" type="button" value="Alt+F4" onclick="onAltF4" />
+      </div>
+      <div class="row">
+        <input class="btn" type="button" value="电源" onclick="onOpenPower" />
+      </div>
+    </div>
+
+    <!-- 音量二级菜单 -->
+    <div class="pad {{busy ? 'dim' : ''}}" if="{{!diagOpen && view === 'vol'}}">
+      <div class="row row-top">
+        <input class="btn sym btn-left" type="button" value="－" onclick="onVolDown" />
+        <input class="btn sym" type="button" value="＋" onclick="onVolUp" />
+      </div>
+      <div class="row">
+        <input class="btn" type="button" value="静音" onclick="onMute" />
+      </div>
+    </div>
+
+    <!-- 电源二级菜单：关机/重启保留 3 秒二次确认 -->
+    <div class="pad {{busy ? 'dim' : ''}}" if="{{!diagOpen && view === 'power'}}">
+      <div class="row row-top">
+        <input class="btn btn-left" type="button" value="睡眠" onclick="onSleep" />
+        <input class="{{restartClass}}" type="button" value="{{restartLabel}}" onclick="onRestart" />
+      </div>
+      <div class="row">
+        <input class="{{shutdownClass}}" type="button" value="{{shutdownLabel}}" onclick="onShutdown" />
+      </div>
+      <div class="row">
+        <input class="btn alt" type="button" value="取消" onclick="onAbort" />
+      </div>
+    </div>
+
+    <!-- 运行二级菜单：条目与命令全部由电脑端下发 -->
+    <div class="pad {{busy ? 'dim' : ''}}" if="{{!diagOpen && view === 'run'}}">
+      <text class="menu-title">电脑端运行项</text>
+      <text class="empty" if="{{runItems.length === 0}}">电脑端还没有配置运行项</text>
+      <list class="run-list" if="{{runItems.length > 0}}">
+        <list-item type="run" class="run-item" for="{{runItems}}" @click="onRunTap($item)">
+          <text class="run-name">{{$item.name}}</text>
+        </list-item>
+      </list>
+    </div>
+
+    <!-- 诊断折叠态：主界面底部保留一行摘要，展开后替换控制区 -->
+    <text class="diag-sum" if="{{!diagOpen && view === 'main'}}">{{dbgSum}}</text>
+
+    <!-- 诊断模式：展开时替换控制区，避免内容超出屏幕 -->
+    <div class="diag" if="{{diagOpen}}">
+      <text class="diag-line">apk   {{dbgApk}}</text>
+      <text class="diag-line">ready {{dbgReady}}</text>
+      <text class="diag-line">evt   {{dbgEvt}}</text>
+      <text class="diag-line">send  {{dbgSend}}</text>
+      <text class="diag-line">recv  {{dbgRecv}}</text>
+      <text class="diag-line">diag  {{dbgDiag}}</text>
+    </div>
+
+    <text class="result {{resultClass}}" if="{{resultText && !diagOpen}}">{{resultText}}</text>
+  </div>
+</template>
+
+<script>
+import interconnect from '@system.interconnect'
+import prompt from '@system.prompt'
+
+// 共享密钥：必须与 PC 端配置一致；留空表示不校验。
+// 部署时在本地填写，切勿把真实密钥提交到仓库。
+const CONFIG = {
+  secret: ''
+}
+
+// 手环只上报"按了哪个键"，命令含义、音量步长、电源动作全部在电脑端计算。
+//   手环 -> 电脑: {"type":"hello","secret":"..."}
+//                 {"type":"key","id":"r1","key":"vol_up","secret":"..."}
+//                 {"type":"key","id":"r2","key":"run:<序号>","secret":"..."}
+//   电脑 -> 手环: {"type":"result","id":"r1","ok":true,"message":"音量 42%"}
+//                 {"type":"menu","items":[{"id":"0","name":"..."}]}
+const CMD_TIMEOUT_MS = 8000
+const BUSY_MS = 1500
+const ARM_SECONDS = 3
+const RESULT_MS = 3000
+// 启动后允许解锁的时间窗；过期后本次运行内不再接受解锁
+const UNLOCK_WINDOW_MS = 3000
+
+export default {
+  // Vela 规范：private 与 data 不可同时声明；此处仅放界面响应式状态。
+  // interconnect 连接对象、定时器等非响应式实例挂在 this 上。
+  private: {
+    status: '连接中',
+    sub: '正在握手',
+    linked: false,
+    busy: false,
+    diagOpen: false,
+    view: 'main',
+    runItems: [],
+    resultText: '',
+    resultClass: '',
+    pendingCmd: '',
+    shutdownLabel: '关机',
+    restartLabel: '重启',
+    shutdownClass: 'btn danger',
+    restartClass: 'btn warn',
+    dbgApk: '?',
+    dbgReady: '?',
+    dbgSum: '诊断：等待探测',
+    dbgEvt: '-',
+    dbgSend: '-',
+    dbgRecv: '-',
+    dbgDiag: '?'
+  },
+
+  onReady () {
+    try {
+      this._initRuntime()
+      this._openUnlockWindow()
+      this._createConn()
+      this._checkLink()
+    } catch (e) {
+      this._reportError('init', e)
+    }
+  },
+  onShow () {
+    try {
+      if (this._runtimeReady) this._checkLink()
+    } catch (e) {
+      this._reportError('onShow', e)
+    }
+  },
+  onHide () {
+    if (this.statusTimer) { clearInterval(this.statusTimer); this.statusTimer = 0 }
+  },
+  onDestroy () { this._teardown() },
+
+  _reportError (where, e) {
+    const msg = (e && (e.message || e.errMsg || String(e))) || String(e)
+    try {
+      this.status = '不可用'
+      this.sub = '中继接口异常'
+      this.linked = false
+      this._setResult(where + ': ' + msg, 'bad')
+    } catch (x) {}
+  },
+
+  _initRuntime () {
+    if (this._runtimeReady) return
+    this._runtimeReady = true
+    this.conn = null
+    this.linked = false
+    this._helloSent = false
+    this.statusTimer = 0
+    this.resultTimer = 0
+    this.busyTimer = 0
+    this.armTimer = 0
+    this.armLeft = 0
+    this.seq = 0
+    this.pending = {}
+    this._locked = true
+    this._unlockWindow = false
+    this._unlockTimer = 0
+  },
+
+  // ---------------- 隐形锁 ----------------
+  // 启动后 3 秒内右→左滑解锁；过期后保持隐形锁定，需退出重进才会再次开启判定窗。
+  _openUnlockWindow () {
+    this._locked = true
+    this._unlockWindow = true
+    if (this._unlockTimer) clearTimeout(this._unlockTimer)
+    this._unlockTimer = setTimeout(() => {
+      this._unlockTimer = 0
+      this._unlockWindow = false
+    }, UNLOCK_WINDOW_MS)
+  },
+
+  _unlock () {
+    if (this._unlockTimer) { clearTimeout(this._unlockTimer); this._unlockTimer = 0 }
+    this._unlockWindow = false
+    this._locked = false
+  },
+
+  // ---------------- 与手机中继 APP 的连接 ----------------
+
+  _createConn () {
+    // interconnect.instance() 由系统维护底层蓝牙通道，重复创建会替换监听实例
+    this.conn = interconnect.instance()
+    this.conn.onopen = () => {
+      this.dbgEvt = 'open'
+      this.linked = true
+      this.status = '已连接'
+      this.sub = '电脑在线'
+      this._sendHello()
+    }
+    this.conn.onmessage = (res) => {
+      this._onMessage(res && res.data)
+    }
+    this.conn.onclose = () => {
+      this.dbgEvt = 'close'
+      this.linked = false
+      this._helloSent = false
+      this.status = '未连接'
+      this.sub = '打开电脑直连器'
+      this._failAllPending('电脑连接已断开')
+    }
+    this.conn.onerror = (res) => {
+      const d = (res && res.data) || ''
+      this.dbgEvt = 'err:' + d
+      this.linked = false
+      this.status = '未连接'
+      this.sub = '打开电脑直连器'
+    }
+  },
+
+  // 折叠态诊断摘要：把内部状态码翻译成一句人话
+  _syncDbgSum () {
+    const apk = this.dbgApk === '1' ? '通道正常' : ('通道 ' + this.dbgApk)
+    const ready = this.dbgReady === '1' ? '就绪' : ('ready ' + this.dbgReady)
+    this.dbgSum = '诊断：' + apk + ' · ' + ready
+  },
+
+  // 周期自检：通道状态 + 手机端配套 APP 是否就位
+  _checkLink () {
+    const probe = () => {
+      if (!this.conn) return
+      try {
+        const apk = this.conn.getApkStatus()
+        this.dbgApk = String(apk)
+        // getApkStatus 在不同固件上返回值不同：有的是数字 1，有的是字符串 'CONNECTED'
+        const apkOk = apk === 1 || apk === '1' || apk === 'CONNECTED' || apk === 'connected'
+        if (!apkOk && !this.linked) {
+          this.status = '未连接'
+          this.sub = '打开电脑直连器'
+        }
+      } catch (e) {
+        this.dbgApk = 'ex:' + ((e && e.message) || String(e))
+      }
+      this._syncDbgSum()
+      // getReadyState 在部分手环固件上不存在（报 not a function），
+      // 因此连接状态统一以 onopen/onclose 为准，不再依赖它。
+      if (typeof this.conn.getReadyState === 'function') {
+        try {
+          this.conn.getReadyState({
+            success: (res) => {
+              const st = res && res.status
+              this.dbgReady = String(st)
+              this._syncDbgSum()
+              if (st === 1) {
+                if (!this.linked) {
+                  this.linked = true
+                  this.status = '已连接'
+                  this.sub = '电脑在线'
+                  this._sendHello()
+                }
+              } else if (st === 2 && this.linked) {
+                // 中继已断开：轮询状态必须能向下同步，否则 onclose 不触发时
+                // 界面会一直显示"已连接"，按键只能在发送失败后才发现掉线。
+                this.linked = false
+                this._helloSent = false
+                this.status = '未连接'
+                this.sub = '打开电脑直连器'
+                this._failAllPending('电脑连接已断开')
+              }
+            },
+            fail: (res) => {
+              this.dbgReady = 'fail:' + ((res && res.data) || '?')
+              this._syncDbgSum()
+            }
+          })
+        } catch (e) {
+          this.dbgReady = 'ex:' + ((e && e.message) || String(e))
+          this._syncDbgSum()
+        }
+      } else {
+        this.dbgReady = 'n/a'
+        this._syncDbgSum()
+      }
+      // 首次 hello 若因桥接层尚未就绪而发送失败，这里按周期补发，
+      // 否则 _helloSent 会一直为 false，PC 端永远收不到握手。
+      if (this.linked && !this._helloSent) this._sendHello()
+      // 诊断连接失败原因（官方 API，返回 0=OK 204=超时 1001=未安装 1000=其他）。
+      // 只在诊断页展开时调用：diagnosis 是重量级接口，常驻轮询会干扰按键收发。
+      if (this.diagOpen && typeof this.conn.diagnosis === 'function') {
+        try {
+          this.conn.diagnosis({
+            timeout: 3000,
+            success: (res) => {
+              this.dbgDiag = 'ok:' + ((res && res.status) || '?')
+            },
+            fail: (res) => {
+              this.dbgDiag = 'fail:' + ((res && res.code) || '?') + ':' + ((res && res.data) || '?')
+            }
+          })
+        } catch (e) {
+          this.dbgDiag = 'ex:' + ((e && e.message) || String(e))
+        }
+      } else {
+        this.dbgDiag = 'n/a'
+      }
+    }
+    probe()
+    if (this.statusTimer) clearInterval(this.statusTimer)
+    this.statusTimer = setInterval(probe, 3000)
+  },
+
+  _sendHello () {
+    if (this._helloSent) return
+    this._sendRaw({ type: 'hello', secret: CONFIG.secret }, () => {
+      this._helloSent = true
+    })
+  },
+
+  // ---------------- 收菜单 / 结果 ----------------
+
+  _onMessage (data) {
+    if (!data) return
+    let frame
+    try {
+      frame = typeof data === 'string' ? JSON.parse(data) : data
+    } catch (e) {
+      this.dbgRecv = 'bad'
+      return
+    }
+    this.dbgRecv = frame.type || '?'
+    // 电脑端下发运行菜单：条目数量与名称均由电脑端决定
+    if (frame.type === 'menu') {
+      const raw = frame.items
+      const items = []
+      if (raw && raw.length) {
+        for (let i = 0; i < raw.length; i++) {
+          const it = raw[i] || {}
+          const id = it.id === undefined || it.id === null ? '' : String(it.id)
+          if (!id) continue
+          const name = it.name ? String(it.name) : id
+          items.push({ id: id, name: name })
+        }
+      }
+      this.runItems = items
+      this.dbgRecv = 'menu:' + items.length
+      if (this.view === 'run' && items.length === 0) {
+        this._setResult('电脑端还没有配置运行项', '')
+      }
+      return
+    }
+    if (frame.type !== 'result') return
+    const p = this.pending[frame.id]
+    if (!p) return
+    delete this.pending[frame.id]
+    if (p.timer) clearTimeout(p.timer)
+    const msg = frame.message || (frame.ok ? '完成' : '失败')
+    this._setResult(msg, frame.ok ? 'ok' : 'bad')
+    if (!frame.ok) this.toast(msg)
+  },
+
+  _failAllPending (reason) {
+    Object.keys(this.pending).forEach(k => {
+      const p = this.pending[k]
+      if (p && p.timer) clearTimeout(p.timer)
+      try { p && p.reject && p.reject({ message: reason }) } catch (e) {}
+    })
+    this.pending = {}
+  },
+
+  // ---------------- 发按键 ----------------
+
+  _sendRaw (obj, okCb, failCb) {
+    if (!this.conn) {
+      this.dbgSend = 'no conn'
+      failCb && failCb(new Error('no conn'))
+      return
+    }
+    // interconnect.send 正确字段名为 data（单数），值传对象，桥接层负责序列化。
+    this.conn.send({
+      data: obj,
+      success: () => {
+        this.dbgSend = 'ok:' + (obj.key || obj.type || '?')
+        okCb && okCb()
+      },
+      fail: (res) => {
+        const msg = (res && res.data) || '?'
+        const code = (res && res.code) || '?'
+        this.dbgSend = 'fail:' + code + ':' + msg
+        failCb && failCb(new Error(msg))
+      }
+    })
+  },
+
+  sendCmd (key) {
+    // 隐形锁定：不发包，但界面照常显示“已发送”，避免暴露锁的存在
+    if (this._locked) {
+      this._setResult('已发送', '')
+      return
+    }
+    if (!this.linked) {
+      this.toast('电脑未连接：请确认电脑蓝牙已开、直连器已运行')
+      return
+    }
+    if (this.busy) return
+    this.busy = true
+    if (this.busyTimer) clearTimeout(this.busyTimer)
+    this.busyTimer = setTimeout(() => { this.busy = false }, BUSY_MS)
+
+    const id = 'r' + (++this.seq)
+    const timer = setTimeout(() => {
+      if (!this.pending[id]) return
+      delete this.pending[id]
+      this._setResult('电脑无响应，请检查电脑端', 'bad')
+    }, CMD_TIMEOUT_MS)
+    this.pending[id] = { timer }
+    this._sendRaw({ type: 'key', key: key, id: id, secret: CONFIG.secret }, null, (e) => {
+      if (this.pending[id]) {
+        clearTimeout(this.pending[id].timer)
+        delete this.pending[id]
+      }
+      this._setResult('发送失败：' + ((e && e.message) || '未知'), 'bad')
+    })
+  },
+
+  // ---------------- 结果提示 ----------------
+
+  _setResult (text, kind) {
+    this.resultText = text
+    this.resultClass = kind || ''
+    if (this.resultTimer) { clearTimeout(this.resultTimer); this.resultTimer = 0 }
+    if (this.pendingCmd) return
+    this.resultTimer = setTimeout(() => {
+      this.resultText = ''
+      this.resultClass = ''
+      this.resultTimer = 0
+    }, RESULT_MS)
+  },
+
+  // ---------------- 危险操作的二次确认（3 秒倒计时） ----------------
+
+  _arm (cmd) {
+    this.pendingCmd = cmd
+    this.armLeft = ARM_SECONDS
+    // 清掉上一条结果提示的自动清除定时器，否则可能在倒计时中途把提示清空
+    if (this.resultTimer) { clearTimeout(this.resultTimer); this.resultTimer = 0 }
+    this._syncArmStyle()
+    this._syncArmText()
+    if (this.armTimer) clearInterval(this.armTimer)
+    this.armTimer = setInterval(() => {
+      this.armLeft--
+      if (this.armLeft <= 0) {
+        this._disarm('已取消')
+      } else {
+        this._syncArmText()
+      }
+    }, 1000)
+  },
+
+  _disarm (msg) {
+    if (this.armTimer) { clearInterval(this.armTimer); this.armTimer = 0 }
+    this.pendingCmd = ''
+    this.armLeft = 0
+    this.shutdownLabel = '关机'
+    this.restartLabel = '重启'
+    this.shutdownClass = 'btn danger'
+    this.restartClass = 'btn warn'
+    if (msg) {
+      this._setResult(msg, '')
+    } else {
+      // 取消/确认时清掉倒计时提示，避免"3 秒内再点确认"残留在屏幕上；
+      // 确认后若命令没能发出（未连接/发送失败），提示会由对应分支重新写入。
+      this.resultText = ''
+      this.resultClass = ''
+    }
+  },
+
+  _syncArmStyle () {
+    if (this.pendingCmd === 'shutdown') {
+      this.shutdownLabel = '确认'
+      this.restartLabel = '重启'
+      this.shutdownClass = 'btn danger armed'
+      this.restartClass = 'btn warn'
+    } else if (this.pendingCmd === 'restart') {
+      this.shutdownLabel = '关机'
+      this.restartLabel = '确认'
+      this.shutdownClass = 'btn danger'
+      this.restartClass = 'btn warn armed'
+    }
+  },
+
+  _syncArmText () {
+    this.resultText = this.armLeft + ' 秒内再点确认'
+    this.resultClass = ''
+  },
+
+  // ---------------- 视图切换 ----------------
+
+  _openView (view) {
+    // 切到二级菜单时关闭诊断页，并取消未完成的危险操作确认
+    this.diagOpen = false
+    this._disarm('')
+    this.view = view
+  },
+
+  onOpenVol () { this._openView('vol') },
+  onOpenPower () { this._openView('power') },
+  onOpenRun () { this._openView('run') },
+
+  onNav () {
+    if (this.diagOpen) {
+      this.diagOpen = false
+      return
+    }
+    if (this.view !== 'main') {
+      this._disarm('')
+      this.view = 'main'
+      return
+    }
+    this.onToggleDiag()
+  },
+
+  // 右滑：二级菜单 / 诊断页返回上一级；主界面则退出应用，恢复系统原有行为
+  onSwipe (e) {
+    // 锁定态：仅在启动判定窗内响应右→左滑解锁；过期后不再接受，只能退出重进
+    if (this._locked) {
+      if (e && e.direction === 'left') {
+        if (this._unlockWindow) this._unlock()
+        return
+      }
+    }
+    if (!e || e.direction !== 'right') return
+    if (this.diagOpen) {
+      this.diagOpen = false
+      return
+    }
+    if (this.view !== 'main') {
+      this._disarm('')
+      this.view = 'main'
+      return
+    }
+    const app = this.$app
+    if (app && typeof app.exit === 'function') {
+      app.exit()
+    } else {
+      this.toast('无法退出应用，请稍后重试')
+    }
+  },
+
+  // ---------------- 手动重连 / 清理 ----------------
+
+  onReconnect () {
+    // 清掉旧连接上未完成的请求，避免重连后仍弹出“电脑无响应”
+    this._failAllPending('正在重连')
+    this._teardownConn()
+    this.linked = false
+    this._helloSent = false
+    this.status = '连接中'
+    this.sub = '正在握手'
+    this._createConn()
+    this._checkLink()
+  },
+
+  onToggleDiag () {
+    this.diagOpen = !this.diagOpen
+  },
+
+  _teardownConn () {
+    if (this.statusTimer) { clearInterval(this.statusTimer); this.statusTimer = 0 }
+    // interconnect 实例由系统持有，置空监听即可，底层通道自动维护
+    if (this.conn) {
+      try {
+        this.conn.onopen = null
+        this.conn.onmessage = null
+        this.conn.onclose = null
+        this.conn.onerror = null
+      } catch (e) {}
+    }
+    this.conn = null
+  },
+
+  _teardown () {
+    this._teardownConn()
+    this._failAllPending('页面已关闭')
+    this._disarm('')
+    if (this._unlockTimer) { clearTimeout(this._unlockTimer); this._unlockTimer = 0 }
+    if (this.resultTimer) { clearTimeout(this.resultTimer); this.resultTimer = 0 }
+    if (this.busyTimer) { clearTimeout(this.busyTimer); this.busyTimer = 0 }
+  },
+
+  toast (msg) {
+    try {
+      prompt.showToast({ message: String(msg), duration: 2000 })
+    } catch (e) {
+    }
+  },
+
+  // ---------------- 按键 ----------------
+  onVolUp () { this.sendCmd('vol_up') },
+  onVolDown () { this.sendCmd('vol_down') },
+  onMute () { this.sendCmd('mute') },
+  onAltTab () { this.sendCmd('alt_tab') },
+  onAltF4 () { this.sendCmd('alt_f4') },
+  onSleep () { this.sendCmd('sleep') },
+  // 电脑端关机/重启有 30 秒延时，这里提供撤销入口
+  onAbort () { this.sendCmd('abort') },
+
+  // 电脑端下发的运行项：$item 形态、索引形态或纯 id 都能处理
+  onRunTap (item) {
+    let id = ''
+    if (item && typeof item === 'object') {
+      id = item.id === undefined || item.id === null ? '' : String(item.id)
+    } else if (typeof item === 'number') {
+      const it = this.runItems[item]
+      id = it && it.id ? String(it.id) : ''
+    } else if (typeof item === 'string') {
+      id = item
+    }
+    if (!id) {
+      this.toast('这一项没有配置运行命令，请到电脑端设置')
+      return
+    }
+    this.sendCmd('run:' + id)
+  },
+
+  onShutdown () {
+    if (this.pendingCmd === 'shutdown') {
+      this._disarm('')
+      this.sendCmd('shutdown')
+    } else {
+      this._arm('shutdown')
+    }
+  },
+
+  onRestart () {
+    if (this.pendingCmd === 'restart') {
+      this._disarm('')
+      this.sendCmd('restart')
+    } else {
+      this._arm('restart')
+    }
+  }
+}
+</script>
+
+<style>
+.page {
+  flex-direction: column;
+  background-color: #000000;
+}
+
+/* ---------- 顶部状态（避开胶囊屏上下弧形边） ---------- */
+.head {
+  padding-top: 44px;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+.head-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  height: 34px;
+}
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  margin-right: 8px;
+}
+.dot-ok { background-color: #30d158; }
+.dot-off { background-color: #5a5a60; }
+.status {
+  flex: 1;
+  color: #ffffff;
+  font-size: 26px;
+}
+.sub {
+  flex: 1;
+  color: #8e8e93;
+  font-size: 18px;
+}
+.mini {
+  width: 52px;
+  height: 28px;
+  font-size: 18px;
+  color: #a0a0a8;
+  background-color: #1b1b22;
+  border-radius: 14px;
+}
+
+/* ---------- 控制区：2 列网格，所有按钮 76x64 ---------- */
+.pad {
+  flex-direction: column;
+  padding-left: 16px;
+  padding-right: 16px;
+  padding-top: 6px;
+}
+.dim { opacity: 0.45; }
+.row {
+  flex-direction: row;
+  margin-top: 8px;
+}
+.row-top { margin-top: 0; }
+
+.btn {
+  flex: 1;
+  height: 64px;
+  font-size: 26px;
+  color: #ffffff;
+  background-color: #17171c;
+  border-radius: 32px;
+}
+.btn-left { margin-right: 8px; }
+.sym { font-size: 34px; }
+.alt { font-size: 20px; }
+
+.warn {
+  background-color: #241a0e;
+  color: #ff9f0a;
+}
+.danger {
+  background-color: #2a1113;
+  color: #ff453a;
+}
+.armed {
+  background-color: #ff453a;
+  color: #ffffff;
+}
+
+/* ---------- 运行菜单 ---------- */
+.menu-title {
+  height: 24px;
+  font-size: 18px;
+  color: #8e8e93;
+}
+.empty {
+  margin-top: 8px;
+  font-size: 20px;
+  color: #8e8e93;
+  text-align: center;
+}
+.run-list {
+  height: 260px;
+  margin-top: 8px;
+}
+.run-item {
+  height: 56px;
+  margin-bottom: 6px;
+  background-color: #17171c;
+  border-radius: 28px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+.run-name {
+  font-size: 20px;
+  color: #ffffff;
+  lines: 1;
+}
+
+.result {
+  height: 22px;
+  margin-top: 6px;
+  font-size: 18px;
+  color: #8e8e93;
+  text-align: center;
+  lines: 1;
+}
+
+/* 诊断折叠摘要：一行次要信息，不占控制区 */
+.diag-sum {
+  height: 22px;
+  margin-top: 4px;
+  padding-left: 16px;
+  padding-right: 16px;
+  font-size: 18px;
+  color: #8e8e93;
+  lines: 1;
+}
+.ok { color: #30d158; }
+.bad { color: #ff453a; }
+
+/* ---------- 诊断模式 ---------- */
+.diag {
+  flex-direction: column;
+  padding-left: 16px;
+  padding-right: 16px;
+  padding-top: 10px;
+}
+.diag-line {
+  height: 22px;
+  font-size: 18px;
+  color: #c8c8cf;
+  lines: 1;
+}
+</style>
