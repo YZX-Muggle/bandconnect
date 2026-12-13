@@ -1,0 +1,77 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pc-direct:
+    name: Build pc-direct (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pc-direct
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pc-direct -> target
+
+      # CI 使用默认 crates.io，避免依赖本地国内镜像
+      - name: Use default crates.io registry
+        shell: bash
+        run: |
+          printf '[net]\ngit-fetch-with-cli = true\n' > .cargo/config.toml
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Upload pc-direct.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-direct-windows
+          path: pc-direct/target/release/pc-direct.exe
+          if-no-files-found: error
+
+  band-app:
+    name: Build band-app (Vela debug rpk)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: band-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: band-app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build debug rpk
+        run: npm run build
+
+      - name: Run protocol tests
+        run: node test/simulate.test.mjs
+
+      - name: Upload rpk
+        uses: actions/upload-artifact@v4
+        with:
+          name: band-app-rpk
+          path: band-app/dist/*.rpk
+          if-no-files-found: error
